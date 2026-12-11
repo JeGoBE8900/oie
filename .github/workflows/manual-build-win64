@@ -1,0 +1,180 @@
+name: Sync Upstream & Build Windows 64-bit MSI (No JRE)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: 'Upstream GitHub repository (owner/repo)'
+        required: true
+        default: 'OpenIntegrationEngine/engine'
+      upstream_branch:
+        description: 'Upstream branch to sync'
+        required: true
+        default: 'main'
+
+permissions:
+  contents: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      base_ver: ${{ steps.sync.outputs.base_ver }}
+      synced_sha: ${{ steps.sync.outputs.sha }}
+      build_date: ${{ steps.sync.outputs.build_date }}
+    steps:
+      - name: Checkout fork with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch and merge commits from upstream
+        id: sync
+        env:
+          UPSTREAM: ${{ github.event.inputs.upstream_repo }}
+          BRANCH: ${{ github.event.inputs.upstream_branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch upstream "${BRANCH}" --tags
+          git checkout main
+          git merge "upstream/${BRANCH}" --no-edit
+          git push origin main --follow-tags
+
+          BASE_VER=$(grep -E '^version=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
+          BASE_VER=${BASE_VER:-4.7.0}
+          BUILD_DATE=$(date -u +'%Y%m%d')
+
+          echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+
+  build-windows-msi:
+    needs: sync-upstream
+    runs-on: windows-latest
+    steps:
+      - name: Checkout synced fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up JDK 21 (Temurin x64) for Gradle build
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          architecture: x64
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Build Open Integration Engine
+        shell: pwsh
+        run: |
+          .\gradlew.bat build -x test -PdisableSigning=true
+
+      - name: Package Lightweight 64-bit Windows MSI (No JRE)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $baseVer   = "${{ needs.sync-upstream.outputs.base_ver }}"
+          $shortSha  = "${{ needs.sync-upstream.outputs.synced_sha }}"
+          $buildDate = "${{ needs.sync-upstream.outputs.build_date }}"
+          # Windows Installer requires strict numeric Major.Minor.Build versioning
+          $msiVer    = ($baseVer -split '-')[0]
+
+          $stageDir = "build\msi-stage"
+          $distDir  = "dist"
+          New-Item -ItemType Directory -Force -Path $stageDir, $distDir | Out-Null
+
+          # Copy server setup files (without any bundled JRE)
+          Copy-Item -Path "server\setup\*" -Destination "$stageDir\" -Recurse -Force
+
+          # Rename service binary and config to jgo-oie.exe / jgo-oie.exe.vmoptions
+          if (Test-Path "$stageDir\oieservice.exe") {
+            Rename-Item -Path "$stageDir\oieservice.exe" -NewName "jgo-oie.exe"
+          }
+          if (Test-Path "$stageDir\oieservice.exe.vmoptions") {
+            Rename-Item -Path "$stageDir\oieservice.exe.vmoptions" -NewName "jgo-oie.exe.vmoptions"
+          }
+
+          # Generate WiX v4 source file (jgo-oie.wxs)
+          @"
+          <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+            <Package Name="jgo-oie"
+                     Manufacturer="JeGoBE8900"
+                     Version="$msiVer"
+                     UpgradeCode="7e8c9d4a-3b1f-4c2a-9f8e-1a2b3c4d5e6f"
+                     Scope="perMachine">
+
+              <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+              <MediaTemplate EmbedCab="yes" />
+
+              <StandardDirectory Id="ProgramFiles6432Folder">
+                <Directory Id="INSTALLFOLDER" Name="jgo-oie" />
+              </StandardDirectory>
+
+              <Feature Id="MainFeature" Title="jgo-oie Server" Level="1">
+                <ComponentGroupRef Id="ServiceComponentGroup" />
+                <Files Include="$stageDir\**">
+                  <Exclude Files="$stageDir\jgo-oie.exe" />
+                </Files>
+              </Feature>
+
+              <ComponentGroup Id="ServiceComponentGroup" Directory="INSTALLFOLDER">
+                <Component Id="JgoOieServiceComponent" Guid="9a4b2c1d-8e7f-4a3b-9c2d-5e6f7a8b9c0d">
+                  <File Id="JgoOieExe" Source="$stageDir\jgo-oie.exe" KeyPath="yes" />
+                  <ServiceInstall Id="JgoOieServiceInstall"
+                                  Name="jgo-oie"
+                                  DisplayName="jgo-oie (Open Integration Engine)"
+                                  Description="Open Integration Engine Integration Server (Requires external Java 17/21)"
+                                  Type="ownProcess"
+                                  Vital="yes"
+                                  Start="demand"
+                                  Account="LocalSystem"
+                                  ErrorControl="normal" />
+                  <ServiceControl Id="JgoOieServiceControl"
+                                  Name="jgo-oie"
+                                  Stop="both"
+                                  Remove="uninstall"
+                                  Wait="yes" />
+                </Component>
+              </ComponentGroup>
+            </Package>
+          </Wix>
+          "@ | Set-Content -Path "build\jgo-oie.wxs" -Encoding UTF8
+
+          $finalName = "jgo-oie-msi-win-x64-${buildDate}-${baseVer}+g${shortSha}.msi"
+          $outMsi = Join-Path $distDir $finalName
+
+          # Compile MSI using WiX v4 CLI (pre-installed on windows-latest)
+          wix build "build\jgo-oie.wxs" -arch x64 -o $outMsi
+
+      - name: Upload Windows MSI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jgo-oie-msi-win-x64-${{ needs.sync-upstream.outputs.build_date }}
+          path: dist/*.msi
+
+  publish-nightly-release:
+    needs: [sync-upstream, build-windows-msi]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download MSI package
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish Rolling Nightly Pre-Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: "Nightly Build (${{ needs.sync-upstream.outputs.base_ver }} - ${{ needs.sync-upstream.outputs.build_date }} - ${{ needs.sync-upstream.outputs.synced_sha }})"
+          body: |
+            Manual Windows 64-bit `.msi` build (no bundled JRE) synced from `${{ github.event.inputs.upstream_repo }}` (`${{ needs.sync-upstream.outputs.synced_sha }}`) on `${{ needs.sync-upstream.outputs.build_date }}`.
+          prerelease: true
+          make_latest: false
+          files: artifacts/*.msi
