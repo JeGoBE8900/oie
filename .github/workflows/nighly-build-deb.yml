@@ -1,0 +1,189 @@
+name: Sync Upstream & Build Nightly .deb
+
+on:
+  #schedule:
+    # Runs daily at 02:00 UTC
+    # - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: 'Upstream GitHub repository (owner/repo)'
+        required: true
+        default: 'OpenIntegrationEngine/engine'
+      upstream_branch:
+        description: 'Upstream branch to sync'
+        required: true
+        default: 'main'
+
+permissions:
+  contents: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      base_ver: ${{ steps.sync.outputs.base_ver }}
+      synced_sha: ${{ steps.sync.outputs.sha }}
+      has_changes: ${{ steps.sync.outputs.has_changes }}
+    steps:
+      - name: Checkout fork with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch and merge all commits from upstream
+        id: sync
+        env:
+          UPSTREAM: ${{ github.event.inputs.upstream_repo || 'OpenIntegrationEngine/engine' }}
+          BRANCH: ${{ github.event.inputs.upstream_branch || 'main' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch upstream --tags
+
+          git checkout main
+          BEFORE_SHA=$(git rev-parse HEAD)
+
+          # Fast-forward or merge upstream commits into fork's main branch
+          git merge "upstream/${BRANCH}" --no-edit
+          AFTER_SHA=$(git rev-parse HEAD)
+
+          # Push synced commits and tags back to your fork
+          git push origin main --tags
+
+          # Extract base version directly from gradle.properties
+          BASE_VER=$(grep -E '^version=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
+          BASE_VER=${BASE_VER:-4.7.0}
+
+          echo "base_ver=${BASE_VER}" >> $GITHUB_OUTPUT
+          echo "sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ] || [ "${BEFORE_SHA}" != "${AFTER_SHA}" ]; then
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+          fi
+
+  build-deb:
+    needs: sync-upstream
+    if: needs.sync-upstream.outputs.has_changes == 'true'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout synced fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Build Open Integration Engine
+        run: |
+          chmod +x ./gradlew
+          ./gradlew build -x test -PdisableSigning=true
+
+      - name: Package .deb (${{ matrix.arch }})
+        run: |
+          BASE_VER="${{ needs.sync-upstream.outputs.base_ver }}"
+          BUILD_DATE=$(date -u +'%Y%m%d')
+          SHORT_SHA="${{ needs.sync-upstream.outputs.synced_sha }}"
+          DEB_VER="${BASE_VER}~nightly${BUILD_DATE}+g${SHORT_SHA}"
+
+          PKG_NAME="open-integration-engine"
+          PKG_DIR="build/deb/${PKG_NAME}_${DEB_VER}_${{ matrix.arch }}"
+
+          mkdir -p "${PKG_DIR}/DEBIAN" \
+                   "${PKG_DIR}/opt/oie" \
+                   "${PKG_DIR}/etc/systemd/system" \
+                   "${PKG_DIR}/var/log/oie" \
+                   dist
+
+          cp -a server/setup/. "${PKG_DIR}/opt/oie/"
+          chmod +x "${PKG_DIR}/opt/oie/oieserver"
+
+          cat <<EOF > "${PKG_DIR}/DEBIAN/control"
+          Package: ${PKG_NAME}
+          Version: ${DEB_VER}
+          Section: misc
+          Priority: optional
+          Architecture: ${{ matrix.arch }}
+          Maintainer: JeGoBE8900 <noreply@github.com>
+          Depends: default-jre-headless (>= 2:1.17) | temurin-21-jre | temurin-17-jre
+          Description: Open Integration Engine (Nightly Build)
+           Open-source healthcare integration engine synced from upstream.
+          EOF
+
+          cat <<EOF > "${PKG_DIR}/etc/systemd/system/oie.service"
+          [Unit]
+          Description=Open Integration Engine
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=oie
+          Group=oie
+          WorkingDirectory=/opt/oie
+          ExecStart=/opt/oie/oieserver
+          Restart=on-failure
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          cat <<'EOF' > "${PKG_DIR}/DEBIAN/postinst"
+          #!/bin/sh
+          set -e
+          if ! id -u oie >/dev/null 2>&1; then
+            useradd --system --no-create-home --shell /usr/sbin/nologin oie
+          fi
+          chown -R oie:oie /opt/oie /var/log/oie
+          systemctl daemon-reload || true
+          EOF
+          chmod 0755 "${PKG_DIR}/DEBIAN/postinst"
+
+          find "${PKG_DIR}/opt/oie/conf" -maxdepth 1 -type f 2>/dev/null | \
+            sed "s|^${PKG_DIR}||" > "${PKG_DIR}/DEBIAN/conffiles" || true
+
+          dpkg-deb --build --root-owner-group "${PKG_DIR}" "dist/${PKG_NAME}_${DEB_VER}_${{ matrix.arch }}.deb"
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oie-nightly-deb-${{ matrix.arch }}
+          path: dist/*.deb
+
+  publish-nightly-release:
+    needs: [sync-upstream, build-deb]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download .deb packages
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish Rolling Nightly Pre-Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: "Nightly Build (${{ needs.sync-upstream.outputs.base_ver }} - ${{ needs.sync-upstream.outputs.synced_sha }})"
+          body: |
+            Automated nightly `.deb` build synced from `OpenIntegrationEngine/engine` (`${{ needs.sync-upstream.outputs.synced_sha }}`).
+          prerelease: true
+          make_latest: false
+          files: artifacts/*.deb
