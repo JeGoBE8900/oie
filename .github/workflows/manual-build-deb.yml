@@ -1,9 +1,6 @@
-name: Sync Upstream & Build Nightly .deb
+name: Sync Upstream & Build Manual .deb
 
 on:
-  #schedule:
-    # Runs daily at 02:00 UTC
-    # - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       upstream_repo:
@@ -24,7 +21,6 @@ jobs:
     outputs:
       base_ver: ${{ steps.sync.outputs.base_ver }}
       synced_sha: ${{ steps.sync.outputs.sha }}
-      has_changes: ${{ steps.sync.outputs.has_changes }}
     steps:
       - name: Checkout fork with full history
         uses: actions/checkout@v4
@@ -35,41 +31,32 @@ jobs:
       - name: Fetch and merge all commits from upstream
         id: sync
         env:
-          UPSTREAM: ${{ github.event.inputs.upstream_repo || 'OpenIntegrationEngine/engine' }}
-          BRANCH: ${{ github.event.inputs.upstream_branch || 'main' }}
+          UPSTREAM: ${{ github.event.inputs.upstream_repo }}
+          BRANCH: ${{ github.event.inputs.upstream_branch }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git remote add upstream "https://github.com/${UPSTREAM}.git"
-          git fetch upstream --tags
+          git fetch upstream "${BRANCH}" --tags
 
           git checkout main
-          BEFORE_SHA=$(git rev-parse HEAD)
 
           # Fast-forward or merge upstream commits into fork's main branch
           git merge "upstream/${BRANCH}" --no-edit
-          AFTER_SHA=$(git rev-parse HEAD)
 
-          # Push synced commits and tags back to your fork
-          git push origin main --tags
+          # Push synced commits back to your fork
+          git push origin main --follow-tags
 
           # Extract base version directly from gradle.properties
           BASE_VER=$(grep -E '^version=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
           BASE_VER=${BASE_VER:-4.7.0}
 
-          echo "base_ver=${BASE_VER}" >> $GITHUB_OUTPUT
-          echo "sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ] || [ "${BEFORE_SHA}" != "${AFTER_SHA}" ]; then
-            echo "has_changes=true" >> $GITHUB_OUTPUT
-          else
-            echo "has_changes=false" >> $GITHUB_OUTPUT
-          fi
+          echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
   build-deb:
     needs: sync-upstream
-    if: needs.sync-upstream.outputs.has_changes == 'true'
     strategy:
       matrix:
         include:
@@ -183,7 +170,7 @@ jobs:
           tag_name: nightly
           name: "Nightly Build (${{ needs.sync-upstream.outputs.base_ver }} - ${{ needs.sync-upstream.outputs.synced_sha }})"
           body: |
-            Automated nightly `.deb` build synced from `OpenIntegrationEngine/engine` (`${{ needs.sync-upstream.outputs.synced_sha }}`).
+            Manual `.deb` build synced from `${{ github.event.inputs.upstream_repo }}` (`${{ needs.sync-upstream.outputs.synced_sha }}`).
           prerelease: true
           make_latest: false
           files: artifacts/*.deb
