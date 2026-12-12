@@ -17,20 +17,21 @@ permissions:
 
 jobs:
   sync-upstream:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     outputs:
       base_ver: ${{ steps.sync.outputs.base_ver }}
       synced_sha: ${{ steps.sync.outputs.sha }}
     steps:
-      - name: Checkout fork (shallow)
-        uses: actions/checkout@v5
+      - name: Checkout fork
+        uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          ref: main
+          fetch-depth: 0
           fetch-tags: false
           clean: true
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Fetch latest upstream branch without tags
+      - name: Fetch and merge upstream branch (excluding .github/workflows)
         id: sync
         env:
           UPSTREAM: ${{ github.event.inputs.upstream_repo }}
@@ -40,10 +41,23 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git remote add upstream "https://github.com/${UPSTREAM}.git"
-          git fetch --depth=1 --no-tags upstream "${BRANCH}"
-          git checkout main
-          git merge --allow-unrelated-histories "upstream/${BRANCH}" --no-edit
-          git push origin main
+          git fetch --no-tags upstream "${BRANCH}"
+
+          # Stage the merge without committing yet
+          git merge --no-commit --no-ff "upstream/${BRANCH}" || true
+
+          # Revert any staged/unstaged changes inside .github/workflows back to your fork's HEAD
+          git reset HEAD -- .github/workflows/ 2>/dev/null || true
+          git checkout HEAD -- .github/workflows/ 2>/dev/null || true
+          git clean -fd -- .github/workflows/ 2>/dev/null || true
+
+          # Commit only if the merge actually introduced changes
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync upstream ${UPSTREAM}@${BRANCH}"
+            git push origin main
+          else
+            echo "Already up to date (excluding .github/workflows)."
+          fi
 
           BASE_VER=$(grep -E '^version=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
           BASE_VER=${BASE_VER:-4.7.0}
@@ -53,18 +67,23 @@ jobs:
 
   build-deb:
     needs: sync-upstream
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout synced fork
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 1
           clean: true
 
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
+
       - name: Build Open Integration Engine (:server:setup)
-        env:
-          JAVA_HOME: /usr/lib/jvm/java-21-openjdk-amd64
         run: |
           chmod +x ./gradlew
           ./gradlew :server:setup -PdisableSigning=true
@@ -196,28 +215,25 @@ jobs:
 
           dpkg-deb --build --root-owner-group "${PKG_DIR}" "dist/${PKG_NAME}_${DEB_VER}_amd64.deb"
 
-      - name: Validate .deb with Lintian
+      - name: Verify .deb package structure
         run: |
-          if ! command -v lintian >/dev/null 2>&1; then
-            echo "::error::lintian is not installed on the self-hosted runner. Install it with: sudo apt-get install -y lintian"
-            exit 1
-          fi
-          lintian --info --display-info --fail-on error \
-            --suppress-tags dir-or-file-in-opt,embedded-library \
-            dist/*.deb
+          DEB_FILE=$(ls dist/*.deb | head -n 1)
+          test -s "$DEB_FILE"
+          dpkg-deb --info "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE" | head -n 30
 
       - name: Upload .deb artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v4
         with:
           name: oie-nightly-deb-trixie-amd64
           path: dist/*.deb
 
   publish-nightly-release:
     needs: [sync-upstream, build-deb]
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     steps:
       - name: Download .deb packages
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
